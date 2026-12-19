@@ -1,108 +1,158 @@
-# 💳 UPI Simulation System
+# UPI Simulation System v2.0
 
-[![Python](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/)
-[![Asyncio](https://img.shields.io/badge/asyncio-enabled-green)](https://docs.python.org/3/library/asyncio.html)
+A modernized, zero-dependency Python simulation of India's **Unified Payments Interface (UPI)** featuring an **HTTP/REST Bank Server**, **ACID double-entry SQLite WAL ledger**, **salted `scrypt` authentication**, **signed `upi://pay` QR URIs**, **anti-replay & idempotency protection**, **HMAC-verified merchant webhooks** (zero PIN exposure to merchants), and a **live privacy-masked web dashboard**.
 
-A modular Python-based simulation of a **Unified Payments Interface (UPI)** system demonstrating:
-- 🔐 Secure user and merchant registration
-- 📄 QR-based payment routing
-- ⛓️ Blockchain-style transaction ledger
-- ⚡ Concurrency-safe, async-driven bank server
-- 🧪 Stress-tested with 10,000 simulated users
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue)](https://www.python.org/)
+[![Dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)](#quick-start)
 
 ---
 
-## 🚀 Why this project is impressive
+## Architecture
 
-✅ End-to-end architecture with separate components for user, merchant (POS/UPI machine), and bank  
-✅ Asyncio-powered bank + threaded UPI machines for realistic concurrency  
-✅ Tamper-evident append-only ledger (hash-linked blocks)  
-✅ Real-world inspired flow: QR codes, PIN validation, balance management  
-✅ Load tested for high concurrency with 10,000 simulated users  
-
----
-
-## 🛠 Setup Instructions
-
-### 1️⃣ Clone the repo
-```bash
-git clone https://github.com/abhiniveshmitra/UPI
-cd upi-simulation
+```mermaid
+flowchart LR
+    U["User Client (user_client.py)"] -->|"1. Verify QR & pay directly (HTTPS/HTTP + PIN + nonce + idempotency key)"| B["Bank Server (bank_server.py)"]
+    M["Merchant POS (upi_machine.py)"] -->|"0. Register & request signed QR"| B
+    B -->|"2. HMAC-signed payment.succeeded webhook (NO PIN)"| M
+    B --> S[("SQLite WAL\nDouble-Entry + Hash Chain")]
+    B --> D["Live Web Dashboard (GET /)"]
 ```
 
+### What Changed from v1 (2025)
+
+| Area | Legacy v1 | Modernized v2 |
+|---|---|---|
+| **Money & Settlement** | Binary `float`; merchant never credited; negative amounts allowed | Exact integer **paise** (`1 INR = 100 paise`); atomic debit + credit double-entry; self-transfer/NaN/Inf/limit checks |
+| **Ledger Integrity** | In-memory list; `verify_chain()` skipped `txn_id` & final block tampering | Persistent **SQLite WAL**; contiguous `idx` + `prev_hash` + `txn_id` + canonical `block_hash` + balance reconciliation |
+| **PIN & Auth Security** | Plain unsalted SHA-256; PIN echoed via `input()`, sent through POS & printed to stdout | Salted **`scrypt`** (`N=16384, r=8, p=1`, constant-time check); `getpass` hidden input; **5-attempt lockout**; merchant POS never sees PIN |
+| **Protocol & QR** | Raw unframed TCP `read(4096)`; fake `VMID:PORT` QR with truncated SHA-256 | **HTTP/1.1 JSON REST API** + optional TLS 1.2+; standard **HMAC-signed `upi://pay?...`** URIs; anti-replay nonce + UTC timestamp window + idempotency keys |
+| **Observability** | Print statements only | Self-contained **live web dashboard** (`/`), masked public ledger, interactive QR signature verifier |
+| **Benchmarks & Hygiene** | Hardcoded `VMID`; misnamed `simulate_users.py` duplicate; no tests or packaging | Auto-setup reproducible benchmark (`simulate_10000_users.py`), accurate `pin_security_demo.py`, `pyproject.toml`, GitHub Actions CI, full `unittest` suite |
+
 ---
 
-### 2️⃣ Start the bank server  
-Open **Terminal 1**
+## Quick Start
+
+Requires **Python 3.11+**. Core features need **no third-party packages**.
+
 ```bash
-python3 bank_server.py
+git clone https://github.com/abhiniveshmitra/UPI.git
+cd UPI
 ```
-_Listens on port 5000, handles registration and transactions asynchronously._
 
----
+Optional extras (for scannable PNG/ASCII QR rendering or dev checks):
 
-### 3️⃣ Start a UPI machine  
-Open **Terminal 2**
 ```bash
-python3 upi_machine.py
+pip install -e ".[qr]"      # optional: qrcode + Pillow
+pip install -e ".[dev]"     # optional: pytest + ruff
 ```
-During setup, enter:
-- Merchant Name
-- Password
-- Starting Balance
-- Unique Port (e.g., `6001`)
 
-A QR PNG like `merchantname_qr.png` will be generated.
+### 1. Start the Bank Server & Live Dashboard
 
----
-
-### 4️⃣ Simulate user actions  
-Open **Terminal 3**
 ```bash
-python3 user_client.py
+python bank_server.py
 ```
-Options:
-- Register User (get MMID)
-- Make Payment (paste QR content like `VMID:PORT`)
 
----
+- API & Dashboard: `http://127.0.0.1:5000/`
+- SQLite DB persists across restarts in `data/upi_bank.db` (override with `--db :memory:`).
+- Optional TLS: `python bank_server.py --tls-cert cert.pem --tls-key key.pem`
+- KDF profiles: `--kdf-profile standard` (default, 16 MiB scrypt), `high` (32 MiB), or `benchmark` (load-testing only).
 
-### 5️⃣ (Optional) Stress test with 10,000 users  
-Open **Terminal 4**
+### 2. Start a Merchant POS & Signed QR Receiver
+
+In a second terminal:
+
 ```bash
-python3 simulate_10000_users.py
+python upi_machine.py --name "Coffee Shop" --handle coffee --port 6001
 ```
-- Saves results to `simulation_results.json`
-- Prints summary stats
+
+Prints the HMAC-signed `upi://pay?pa=coffee@upi&...` URI (plus ASCII/PNG QR when `[qr]` is installed) and listens on `http://127.0.0.1:6001/notify` for verified HMAC-signed bank confirmations.
+
+### 3. Run the User Client
+
+In a third terminal:
+
+```bash
+python user_client.py
+```
+
+Register a user, paste the merchant's `upi://pay?...` URI (verified before prompting for your hidden PIN), send P2P transfers, inspect balances/statements, and verify ledger integrity.
+
+### 4. Run the Reproducible Load Benchmark
+
+```bash
+python simulate_10000_users.py --users 1000 --workers 32 --mode both
+```
+
+Runs sequential (in-process) vs concurrent (live HTTP) against isolated ephemeral SQLite databases, auto-registering the merchant, measuring `p50/p95/p99` latency and throughput, checking ledger chain integrity + balance conservation, and saving `simulation_results.json`. See [comparison.md](comparison.md) for verified results.
+
+### 5. Run the PIN Security Demo
+
+```bash
+python pin_security_demo.py --pin 4321
+```
+
+Demonstrates why legacy unsalted SHA-256 is cracked in milliseconds vs salted `scrypt` + 5-attempt lockout, and accurately summarizes Grover's algorithm ($O(\sqrt{N})$ vs $O(N)$ classical search).
 
 ---
 
-## ⚠️ Limitations
+## REST API Endpoints
 
-- Data is in-memory → no persistence after restart  
-- PINs hashed with SHA256 → for demonstration only (replace with bcrypt/scrypt for production)  
-- No TLS → data transmitted in plaintext  
-- No nonce/timestamp → vulnerable to replay attacks in real networks  
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `GET` | `/` | Public | Live privacy-masked ledger dashboard |
+| `GET` | `/api/health` | Public | Health check, currency, KDF profile, TLS status |
+| `GET` | `/api/stats` | Public | Aggregate user, merchant, block, and volume counts |
+| `GET` | `/api/ledger?limit=25` | Public | Recent hash-linked blocks (VPAs masked) |
+| `POST` | `/api/ledger/verify` | Public | Full hash-chain & double-entry reconciliation audit |
+| `POST` | `/api/register/user` | Public | Register user account with scrypt PIN hash |
+| `POST` | `/api/register/merchant` | Public | Register merchant, optional loopback webhook, signed static QR |
+| `POST` | `/api/qr/create` | Merchant password | Generate signed dynamic/static `upi://pay?...` URI |
+| `POST` | `/api/qr/verify` | Public | Verify HMAC signature & merchant existence of a UPI URI |
+| `POST` | `/api/transactions` | User PIN + nonce + idempotency key | Atomic debit/credit transfer (by `upi_uri` or `payee_vpa`) |
+| `POST` | `/api/accounts/balance` | PIN / password | Authenticated account balance check |
+| `POST` | `/api/accounts/statement` | PIN / password | Authenticated account transaction statement |
+| `POST` | `/api/collect` | Merchant password | Initiate a collect request to a user VPA |
+| `POST` | `/api/collect/{id}/approve` | User PIN | Approve and settle a pending collect request |
 
 ---
 
-## 💡 Potential Extensions
+## Running Tests
 
-- Add database persistence (e.g., PostgreSQL, MongoDB)  
-- Add TLS encryption for secure communication  
-- Include nonce/timestamp to block replay attacks  
-- Build a web dashboard to visualize ledger and transactions  
+```bash
+python -m unittest discover -s tests -v
+```
+
+Includes exact paise math, scrypt/HMAC/replay/SSRF validation, QR tampering detection, SQLite persistence across restarts, final-block tamper detection, concurrent double-spend prevention, and full live HTTP end-to-end tests with HMAC webhook verification.
 
 ---
 
-## 📂 Example Output
+## Security Notes & Limitations
 
-```json
-{
-  "user": "user123",
-  "mmid": "aabbccdd112233",
-  "amount": 200,
-  "result": "SUCCESS",
-  "message": "Transaction successful"
-}
+This project is an educational simulator, not a production payment processor. Key safeguards implemented: salted `scrypt`, constant-time verification, per-account lockout, replay window + nonce deduplication, idempotency keys with payload conflict detection, loopback-only webhook SSRF guard, exact integer paise math, and optional TLS 1.2+. Real UPI additionally requires NPCI-certified HSMs, device binding, SIM authentication, asymmetric PKI (NPCI Common Library PIN encryption), distributed consensus/HA databases, and regulatory compliance.
+
+---
+
+## Project Layout
+
+```text
+upi_sim/
+  config.py          # BankConfig, env overrides, scrypt KDF profiles
+  money.py           # Exact integer paise / Decimal INR math
+  security.py        # scrypt, HMAC-SHA256, replay window, validators, SSRF guard, TLS
+  qr.py              # Signed upi://pay URI builder/parser/verifier + optional QR rendering
+  storage.py         # SQLite WAL persistence, ACID transfers, hash chain & reconciliation
+  bank_service.py    # Domain logic, lockout, collect requests, async HMAC webhooks
+  dashboard.py       # Self-contained live HTML/CSS/JS dashboard
+  http_server.py     # Hardened ThreadingHTTPServer REST API
+  merchant_pos.py    # Merchant POS & HMAC-verified /notify webhook server
+  client.py          # Interactive CLI user client (getpass PIN)
+  benchmark.py       # Sequential vs concurrent HTTP benchmark
+  pin_demo.py        # SHA-256 vs scrypt & Grover complexity demo
+tests/               # Unit + concurrency + live HTTP E2E tests
+bank_server.py       # CLI wrapper -> upi_sim.http_server
+upi_machine.py       # CLI wrapper -> upi_sim.merchant_pos
+user_client.py       # CLI wrapper -> upi_sim.client
+simulate_10000_users.py  # CLI wrapper -> upi_sim.benchmark
+pin_security_demo.py # CLI wrapper -> upi_sim.pin_demo
 ```

@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "upi-sim"
+version = "2.0.0"
+description = "Modernized Python UPI payment simulator with SQLite WAL double-entry ledger, scrypt auth, signed QR URIs, replay defense, and live dashboard."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["upi", "payments", "simulation", "ledger", "fintech", "security"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Education",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security :: Cryptography",
+]
+
+[project.optional-dependencies]
+qr = ["qrcode[pil]>=8.0"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+upi-bank = "upi_sim.http_server:main"
+upi-merchant = "upi_sim.merchant_pos:main"
+upi-client = "upi_sim.client:main"
+upi-bench = "upi_sim.benchmark:main"
+upi-pin-demo = "upi_sim.pin_demo:main"
+
+[tool.setuptools.packages.find]
+include = ["upi_sim*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
