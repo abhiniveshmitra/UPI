@@ -26,7 +26,6 @@ RUN pip install --upgrade pip && pip install ".[qr]" \
     && chown -R appuser:appuser /app /data
 
 USER appuser
-VOLUME ["/data"]
 EXPOSE 5000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
