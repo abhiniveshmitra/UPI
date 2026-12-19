@@ -1,0 +1,28 @@
+# Render Blueprint (https://render.com/docs/blueprint-spec)
+# Note: Render's free web service uses ephemeral disk and sleeps on idle.
+# For 24x7 continuous probers and persistent SQLite data, attach a persistent
+# disk mounted at /data on a paid Starter instance (or deploy via Fly.io / Railway).
+services:
+  - type: web
+    name: upi-simulator
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: UPI_HOST
+        value: 0.0.0.0
+      - key: UPI_DB_PATH
+        value: /data/upi_bank.db
+      - key: UPI_ENABLE_PROBER
+        value: "true"
+      - key: UPI_PROBE_INTERVAL_SECONDS
+        value: "30"
+      - key: UPI_TRUST_PROXY
+        value: "true"
+      - key: UPI_RATE_LIMIT_PER_MINUTE
+        value: "120"
+      - key: UPI_MAX_ACCOUNTS
+        value: "500"
+      - key: UPI_SERVER_SECRET
+        generateValue: true

@@ -1,0 +1,38 @@
+# Fly.io configuration (https://fly.io/docs/reference/configuration/)
+# Deploy:
+#   fly launch --no-deploy
+#   fly volumes create upi_data --size 1 --region bom
+#   fly deploy
+app = "upi-simulator"
+primary_region = "bom"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  UPI_HOST = "0.0.0.0"
+  PORT = "5000"
+  UPI_DB_PATH = "/data/upi_bank.db"
+  UPI_ENABLE_PROBER = "true"
+  UPI_PROBE_INTERVAL_SECONDS = "30"
+  UPI_TRUST_PROXY = "true"
+  UPI_RATE_LIMIT_PER_MINUTE = "120"
+  UPI_MAX_ACCOUNTS = "500"
+
+[mounts]
+  source = "upi_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 5000
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/api/health"

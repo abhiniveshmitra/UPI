@@ -77,6 +77,8 @@ class BankConfig:
     tls_key: str | None = None
     server_secret: str | None = None
     rate_limit_per_minute: int = 0  # 0 disables global IP cap (useful for local load tests)
+    trust_proxy: bool = False
+    max_accounts: int = 0  # 0 disables total account cap
     enable_prober: bool = False
     probe_interval_seconds: float = 30.0
     probe_alert_webhook: str | None = None
@@ -95,6 +97,10 @@ class BankConfig:
             raise ValueError("Both tls_cert and tls_key must be provided together")
         if self.probe_interval_seconds < 1.0:
             raise ValueError("probe_interval_seconds must be >= 1.0")
+        if self.rate_limit_per_minute < 0:
+            raise ValueError("rate_limit_per_minute must be >= 0")
+        if self.max_accounts < 0:
+            raise ValueError("max_accounts must be >= 0")
         if self.probe_alert_threshold < 1:
             raise ValueError("probe_alert_threshold must be >= 1")
         if not (0.0 < self.probe_slo_target_pct <= 100.0):
@@ -118,7 +124,7 @@ class BankConfig:
         """Build configuration from optional ``UPI_*`` environment variables."""
         return cls(
             host=os.getenv("UPI_HOST", cls.host),
-            port=int(os.getenv("UPI_PORT", str(cls.port))),
+            port=int(os.getenv("UPI_PORT") or os.getenv("PORT") or str(cls.port)),
             db_path=os.getenv("UPI_DB_PATH", cls.db_path),
             kdf_profile=os.getenv("UPI_KDF_PROFILE", cls.kdf_profile),
             upi_handle=os.getenv("UPI_HANDLE", cls.upi_handle),
@@ -138,6 +144,11 @@ class BankConfig:
             tls_cert=os.getenv("UPI_TLS_CERT") or None,
             tls_key=os.getenv("UPI_TLS_KEY") or None,
             server_secret=os.getenv("UPI_SERVER_SECRET") or None,
+            rate_limit_per_minute=int(
+                os.getenv("UPI_RATE_LIMIT_PER_MINUTE", str(cls.rate_limit_per_minute))
+            ),
+            trust_proxy=os.getenv("UPI_TRUST_PROXY", "").lower() in {"1", "true", "yes"},
+            max_accounts=int(os.getenv("UPI_MAX_ACCOUNTS", str(cls.max_accounts))),
             enable_prober=os.getenv("UPI_ENABLE_PROBER", "").lower() in {"1", "true", "yes"},
             probe_interval_seconds=float(
                 os.getenv("UPI_PROBE_INTERVAL_SECONDS", str(cls.probe_interval_seconds))

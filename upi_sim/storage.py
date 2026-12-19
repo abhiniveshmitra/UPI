@@ -639,6 +639,11 @@ class BankStorage:
                 for row in rows
             ]
 
+    def count_accounts(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM accounts").fetchone()
+            return int(row["cnt"])
+
     def get_stats(self) -> dict[str, Any]:
         with self._lock:
             role_counts = {

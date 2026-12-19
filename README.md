@@ -149,7 +149,20 @@ Demonstrates why legacy unsalted SHA-256 is cracked in milliseconds vs salted `s
 python -m unittest discover -s tests -v
 ```
 
-Includes exact paise math, scrypt/HMAC/replay/SSRF validation, QR tampering detection, SQLite persistence across restarts, final-block tamper detection, concurrent double-spend prevention, and full live HTTP end-to-end tests with HMAC webhook verification.
+Includes exact paise math, scrypt/HMAC/replay/SSRF validation, QR tampering detection, SQLite persistence across restarts, final-block tamper detection, concurrent double-spend prevention, public hosting guards (rate limiting + account cap), continuous synthetic probers, and full live HTTP end-to-end tests with HMAC webhook verification.
+
+---
+
+## Deploy Permanently (24×7 with Live Probers)
+
+Because this app runs a persistent SQLite WAL database and a continuous background prober thread, deploy it on a **container host with a persistent volume** (not serverless functions). Ready-to-use configs are included:
+
+- **Railway** ([railway.json](railway.json)) — Connect this GitHub repo, attach a volume mounted at `/data`, and deploy directly from `Dockerfile`. Set `UPI_SERVER_SECRET` to a random value so signed QRs survive restarts.
+- **Render** ([render.yaml](render.yaml)) — Blueprint deploy using `Dockerfile`. Note: Render's free web tier sleeps and resets disk; attach a persistent disk at `/data` on a Starter instance for continuous 24×7 probers.
+- **Fly.io** ([fly.toml](fly.toml)) — Run `fly launch --no-deploy`, `fly volumes create upi_data --size 1 --region bom`, then `fly deploy`.
+- **Docker** ([Dockerfile](Dockerfile)) — Runs as non-root `appuser` with `/api/health` check, `UPI_ENABLE_PROBER=true`, `UPI_TRUST_PROXY=true`, `UPI_RATE_LIMIT_PER_MINUTE=120`, and `UPI_MAX_ACCOUNTS=500` enabled by default.
+
+> **Security tip:** On public deployments, keep `UPI_RATE_LIMIT_PER_MINUTE`, `UPI_TRUST_PROXY=true`, and `UPI_MAX_ACCOUNTS` enabled to guard against bot registration floods and `scrypt` CPU exhaustion.
 
 ---
 

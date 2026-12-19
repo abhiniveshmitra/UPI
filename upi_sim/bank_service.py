@@ -83,6 +83,15 @@ class BankService:
         )
 
     def register_user(self, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if (
+            self.config.max_accounts > 0
+            and self.storage.count_accounts() >= self.config.max_accounts
+        ):
+            return self._error(
+                "Account limit reached for this public demo instance",
+                503,
+                "ACCOUNT_LIMIT_REACHED",
+            )
         try:
             name = str(data.get("name", "")).strip()
             if len(name) < 2 or len(name) > 80:
@@ -137,6 +146,15 @@ class BankService:
         )
 
     def register_merchant(self, data: dict[str, Any]) -> tuple[dict[str, Any], int]:
+        if (
+            self.config.max_accounts > 0
+            and self.storage.count_accounts() >= self.config.max_accounts
+        ):
+            return self._error(
+                "Account limit reached for this public demo instance",
+                503,
+                "ACCOUNT_LIMIT_REACHED",
+            )
         try:
             name = str(data.get("name", "")).strip()
             if len(name) < 2 or len(name) > 80:

@@ -8,6 +8,9 @@ import logging
 import signal
 import ssl
 import sys
+import threading
+import time
+from collections import deque
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -17,9 +20,37 @@ from .bank_service import BankService
 from .config import KDF_PROFILES, BankConfig
 from .dashboard import DASHBOARD_HTML
 from .prober import EmbeddedProberController, format_prometheus_metrics
-from .security import build_ssl_context
+from .security import build_ssl_context, is_loopback_host
 
 logger = logging.getLogger("upi_sim.http")
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe per-IP sliding 60-second request limiter."""
+
+    def __init__(self, max_per_minute: int) -> None:
+        self.max_per_minute = max(0, int(max_per_minute))
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, client_ip: str) -> bool:
+        if self.max_per_minute <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            dq = self._hits.setdefault(client_ip, deque())
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if len(dq) >= self.max_per_minute:
+                return False
+            dq.append(now)
+            # Opportunistically drop empty stale keys if map grows
+            if len(self._hits) > 2048:
+                stale = [k for k, v in self._hits.items() if not v or v[-1] < cutoff]
+                for k in stale:
+                    del self._hits[k]
+            return True
 
 
 class _UpiThreadingHTTPServer(ThreadingHTTPServer):
@@ -36,6 +67,7 @@ class _UpiThreadingHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.service = service
         self.prober = prober
+        self.rate_limiter = SlidingWindowRateLimiter(service.config.rate_limit_per_minute)
         super().__init__(server_address, handler_cls)
 
 
@@ -52,6 +84,47 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
     @property
     def prober(self) -> EmbeddedProberController | None:
         return self.server.prober  # type: ignore[attr-defined]
+
+    @property
+    def rate_limiter(self) -> SlidingWindowRateLimiter:
+        return self.server.rate_limiter  # type: ignore[attr-defined]
+
+    def _client_ip(self) -> str:
+        if self.service.config.trust_proxy:
+            fwd = self.headers.get("X-Forwarded-For", "").strip()
+            if fwd:
+                return fwd.split(",")[0].strip()
+        return str(self.client_address[0])
+
+    def _check_rate_limit(self, path: str) -> bool:
+        if self.rate_limiter.max_per_minute <= 0:
+            return True
+        if path in {"/api/health", "/metrics"}:
+            return True
+        # Never throttle internal loopback canary probers when running on a public bind
+        if (
+            self.service.config.host == "0.0.0.0"
+            and not self.service.config.trust_proxy
+            and is_loopback_host(str(self.client_address[0]))
+        ):
+            return True
+        if (
+            self.service.config.trust_proxy
+            and not self.headers.get("X-Forwarded-For")
+            and is_loopback_host(str(self.client_address[0]))
+        ):
+            return True
+        if not self.rate_limiter.allow(self._client_ip()):
+            self._send_json(
+                {
+                    "status": "fail",
+                    "code": "RATE_LIMITED",
+                    "message": "Too many requests; please slow down and retry shortly.",
+                },
+                429,
+            )
+            return False
+        return True
 
     def log_message(self, format: str, *args: Any) -> None:
         logger.debug("%s - %s", self.client_address[0], format % args)
@@ -152,6 +225,8 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if not self._check_rate_limit(path):
+            return
         if path in {"/", "/dashboard"}:
             self._send_html(DASHBOARD_HTML)
             return
@@ -197,6 +272,8 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        if not self._check_rate_limit(path):
+            return
         data, err = self._read_json_body()
         if err:
             self._send_json(err[0], err[1])
@@ -326,6 +403,24 @@ def main(argv: list[str] | None = None) -> int:
         default=base.probe_slo_target_pct,
         help=f"SLO availability target %% (default: {base.probe_slo_target_pct})",
     )
+    parser.add_argument(
+        "--rate-limit-per-minute",
+        type=int,
+        default=base.rate_limit_per_minute,
+        help=f"Per-IP requests/minute cap (0=disabled, default: {base.rate_limit_per_minute})",
+    )
+    parser.add_argument(
+        "--trust-proxy",
+        action="store_true",
+        default=base.trust_proxy,
+        help="Read client IP from X-Forwarded-For when hosted behind a reverse proxy",
+    )
+    parser.add_argument(
+        "--max-accounts",
+        type=int,
+        default=base.max_accounts,
+        help=f"Maximum registered accounts (0=unlimited, default: {base.max_accounts})",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable debug request logging")
     args = parser.parse_args(argv)
 
@@ -343,6 +438,9 @@ def main(argv: list[str] | None = None) -> int:
         tls_cert=args.tls_cert,
         tls_key=args.tls_key,
         allow_external_webhooks=args.allow_external_webhooks,
+        rate_limit_per_minute=args.rate_limit_per_minute,
+        trust_proxy=args.trust_proxy,
+        max_accounts=args.max_accounts,
         enable_prober=args.enable_prober,
         probe_interval_seconds=args.probe_interval,
         probe_alert_webhook=args.probe_alert_webhook,
