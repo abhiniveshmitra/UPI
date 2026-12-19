@@ -77,6 +77,11 @@ class BankConfig:
     tls_key: str | None = None
     server_secret: str | None = None
     rate_limit_per_minute: int = 0  # 0 disables global IP cap (useful for local load tests)
+    enable_prober: bool = False
+    probe_interval_seconds: float = 30.0
+    probe_alert_webhook: str | None = None
+    probe_alert_threshold: int = 3
+    probe_slo_target_pct: float = 99.5
 
     def __post_init__(self) -> None:
         get_kdf_params(self.kdf_profile)
@@ -88,6 +93,12 @@ class BankConfig:
             raise ValueError("max_pin_attempts must be positive")
         if bool(self.tls_cert) != bool(self.tls_key):
             raise ValueError("Both tls_cert and tls_key must be provided together")
+        if self.probe_interval_seconds < 1.0:
+            raise ValueError("probe_interval_seconds must be >= 1.0")
+        if self.probe_alert_threshold < 1:
+            raise ValueError("probe_alert_threshold must be >= 1")
+        if not (0.0 < self.probe_slo_target_pct <= 100.0):
+            raise ValueError("probe_slo_target_pct must be between 0 and 100")
 
     @property
     def kdf_params(self) -> ScryptParams:
@@ -127,4 +138,15 @@ class BankConfig:
             tls_cert=os.getenv("UPI_TLS_CERT") or None,
             tls_key=os.getenv("UPI_TLS_KEY") or None,
             server_secret=os.getenv("UPI_SERVER_SECRET") or None,
+            enable_prober=os.getenv("UPI_ENABLE_PROBER", "").lower() in {"1", "true", "yes"},
+            probe_interval_seconds=float(
+                os.getenv("UPI_PROBE_INTERVAL_SECONDS", str(cls.probe_interval_seconds))
+            ),
+            probe_alert_webhook=os.getenv("UPI_PROBE_ALERT_WEBHOOK") or None,
+            probe_alert_threshold=int(
+                os.getenv("UPI_PROBE_ALERT_THRESHOLD", str(cls.probe_alert_threshold))
+            ),
+            probe_slo_target_pct=float(
+                os.getenv("UPI_PROBE_SLO_TARGET_PCT", str(cls.probe_slo_target_pct))
+            ),
         )

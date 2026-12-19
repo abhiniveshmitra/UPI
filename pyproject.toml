@@ -31,6 +31,7 @@ upi-merchant = "upi_sim.merchant_pos:main"
 upi-client = "upi_sim.client:main"
 upi-bench = "upi_sim.benchmark:main"
 upi-pin-demo = "upi_sim.pin_demo:main"
+upi-prober = "upi_sim.prober:main"
 
 [tool.setuptools.packages.find]
 include = ["upi_sim*"]

@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import signal
+import ssl
 import sys
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from .bank_service import BankService
 from .config import KDF_PROFILES, BankConfig
 from .dashboard import DASHBOARD_HTML
+from .prober import EmbeddedProberController, format_prometheus_metrics
 from .security import build_ssl_context
 
 logger = logging.getLogger("upi_sim.http")
@@ -25,8 +27,15 @@ class _UpiThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 512
 
-    def __init__(self, server_address: tuple[str, int], handler_cls: type[BaseHTTPRequestHandler], service: BankService) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        service: BankService,
+        prober: EmbeddedProberController | None = None,
+    ) -> None:
         self.service = service
+        self.prober = prober
         super().__init__(server_address, handler_cls)
 
 
@@ -39,6 +48,10 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
     @property
     def service(self) -> BankService:
         return self.server.service  # type: ignore[attr-defined]
+
+    @property
+    def prober(self) -> EmbeddedProberController | None:
+        return self.server.prober  # type: ignore[attr-defined]
 
     def log_message(self, format: str, *args: Any) -> None:
         logger.debug("%s - %s", self.client_address[0], format % args)
@@ -85,6 +98,31 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive" if keep_alive else "close")
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_text(self, text: str, content_type: str, status: int = 200) -> None:
+        body = text.encode("utf-8")
+        keep_alive = self._should_keep_alive()
+        self.close_connection = not keep_alive
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self._apply_security_headers()
+        self.send_header("Connection", "keep-alive" if keep_alive else "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _get_probe_status(self, recent_limit: int = 30) -> dict[str, Any]:
+        if self.prober is not None:
+            return self.prober.get_status(recent_limit=recent_limit)
+        summary = self.service.storage.get_probe_summary(recent_limit=recent_limit)
+        return {
+            "status": "success",
+            "enabled": False,
+            "interval_seconds": self.service.config.probe_interval_seconds,
+            "slo_target_pct": self.service.config.probe_slo_target_pct,
+            "slo_status": "IDLE" if not summary["probes"] else "HISTORICAL",
+            **summary,
+        }
 
     def _read_json_body(self) -> tuple[dict[str, Any] | None, tuple[dict[str, Any], int] | None]:
         raw_len = self.headers.get("Content-Length")
@@ -134,6 +172,26 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
             payload, status = self.service.public_ledger(limit=limit)
             self._send_json(payload, status)
             return
+        if path == "/api/probes/status":
+            qs = parse_qs(parsed.query)
+            try:
+                limit = int(qs.get("limit", ["30"])[0])
+            except ValueError:
+                self._send_json({"status": "fail", "message": "Invalid limit parameter"}, 400)
+                return
+            self._send_json(self._get_probe_status(recent_limit=limit))
+            return
+        if path == "/metrics":
+            stats = self.service.storage.get_stats()
+            integrity, _ = self.service.verify_integrity()
+            probe_status = self._get_probe_status(recent_limit=1)
+            body = format_prometheus_metrics(
+                stats=stats,
+                integrity=integrity,
+                probe_status=probe_status,
+            )
+            self._send_text(body, "text/plain; version=0.0.4; charset=utf-8")
+            return
         self._send_json({"status": "fail", "message": f"Unknown route: {path}"}, 404)
 
     def do_POST(self) -> None:
@@ -170,6 +228,18 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
                     payload, status = self.service.approve_collect_request(collect_id, data)
             elif path == "/api/ledger/verify":
                 payload, status = self.service.verify_integrity()
+            elif path == "/api/probes/run":
+                if self.prober is None:
+                    payload, status = (
+                        {
+                            "status": "fail",
+                            "code": "PROBER_DISABLED",
+                            "message": "Start server with --enable-prober to trigger synthetic probes",
+                        },
+                        404,
+                    )
+                else:
+                    payload, status = self.prober.trigger_now()
             else:
                 payload, status = {"status": "fail", "message": f"Unknown route: {path}"}, 404
         except Exception as exc:
@@ -180,13 +250,29 @@ class UpiRequestHandler(BaseHTTPRequestHandler):
 
 
 def create_http_server(config: BankConfig | None = None) -> tuple[_UpiThreadingHTTPServer, BankService]:
-    """Create configured HTTP(S) server and backing ``BankService``."""
+    """Create configured HTTP(S) server, backing ``BankService``, and optional prober."""
     cfg = config or BankConfig()
     service = BankService(cfg)
     httpd = _UpiThreadingHTTPServer((cfg.host, cfg.port), UpiRequestHandler, service)
+    client_ssl_ctx: ssl.SSLContext | None = None
     if cfg.tls_cert and cfg.tls_key:
         ctx = build_ssl_context(cfg.tls_cert, cfg.tls_key)
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        client_ssl_ctx = ssl.create_default_context(cafile=cfg.tls_cert)
+        client_ssl_ctx.check_hostname = False
+    if cfg.enable_prober:
+        actual_port = httpd.server_address[1]
+        display_host = "127.0.0.1" if cfg.host == "0.0.0.0" else cfg.host
+        httpd.prober = EmbeddedProberController(
+            bank_url=f"{cfg.scheme}://{display_host}:{actual_port}",
+            storage=service.storage,
+            interval_seconds=cfg.probe_interval_seconds,
+            slo_target_pct=cfg.probe_slo_target_pct,
+            alert_webhook=cfg.probe_alert_webhook,
+            alert_threshold=cfg.probe_alert_threshold,
+            allow_external_webhooks=cfg.allow_external_webhooks,
+            ssl_ctx=client_ssl_ctx,
+        )
     return httpd, service
 
 
@@ -211,6 +297,35 @@ def main(argv: list[str] | None = None) -> int:
         default=base.allow_external_webhooks,
         help="Allow non-loopback merchant callback URLs",
     )
+    parser.add_argument(
+        "--enable-prober",
+        action="store_true",
+        default=base.enable_prober,
+        help="Run built-in continuous synthetic canary probers (8 golden-path & security flows)",
+    )
+    parser.add_argument(
+        "--probe-interval",
+        type=float,
+        default=base.probe_interval_seconds,
+        help=f"Seconds between synthetic probe cycles (default: {base.probe_interval_seconds})",
+    )
+    parser.add_argument(
+        "--probe-alert-webhook",
+        default=base.probe_alert_webhook,
+        help="Optional webhook URL for consecutive probe failure/recovery alerts",
+    )
+    parser.add_argument(
+        "--probe-alert-threshold",
+        type=int,
+        default=base.probe_alert_threshold,
+        help=f"Consecutive failures before firing alert (default: {base.probe_alert_threshold})",
+    )
+    parser.add_argument(
+        "--probe-slo-target",
+        type=float,
+        default=base.probe_slo_target_pct,
+        help=f"SLO availability target %% (default: {base.probe_slo_target_pct})",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable debug request logging")
     args = parser.parse_args(argv)
 
@@ -228,6 +343,11 @@ def main(argv: list[str] | None = None) -> int:
         tls_cert=args.tls_cert,
         tls_key=args.tls_key,
         allow_external_webhooks=args.allow_external_webhooks,
+        enable_prober=args.enable_prober,
+        probe_interval_seconds=args.probe_interval,
+        probe_alert_webhook=args.probe_alert_webhook,
+        probe_alert_threshold=args.probe_alert_threshold,
+        probe_slo_target_pct=args.probe_slo_target,
     )
     httpd, service = create_http_server(cfg)
     actual_port = httpd.server_address[1]
@@ -236,7 +356,10 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("UPI Bank Server v2.0 running at %s", url)
     logger.info("Live ledger dashboard: %s/", url)
+    logger.info("Prometheus metrics:    %s/metrics", url)
     logger.info("Database: %s | KDF: %s", cfg.db_path, cfg.kdf_params.label)
+    if httpd.prober is not None:
+        httpd.prober.start()
 
     def _shutdown(signum: int, _frame: Any) -> None:
         logger.info("Received signal %s; shutting down cleanly...", signum)
@@ -251,6 +374,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if httpd.prober is not None:
+            httpd.prober.stop()
         httpd.server_close()
         service.close()
     return 0

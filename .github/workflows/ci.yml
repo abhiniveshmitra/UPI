@@ -26,10 +26,10 @@ jobs:
         run: python -m pip install --upgrade pip ruff pytest
 
       - name: Syntax check
-        run: python -m compileall -q upi_sim tests bank_server.py upi_machine.py user_client.py simulate_10000_users.py pin_security_demo.py
+        run: python -m compileall -q upi_sim tests bank_server.py upi_machine.py user_client.py simulate_10000_users.py pin_security_demo.py prober.py
 
       - name: Lint with ruff
-        run: ruff check upi_sim tests bank_server.py upi_machine.py user_client.py simulate_10000_users.py pin_security_demo.py
+        run: ruff check upi_sim tests bank_server.py upi_machine.py user_client.py simulate_10000_users.py pin_security_demo.py prober.py
 
       - name: Run unit and E2E tests
         run: python -m unittest discover -s tests -v

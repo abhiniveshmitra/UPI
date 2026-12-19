@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -170,9 +171,26 @@ class BankStorage:
                     created_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS probe_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cycle_id TEXT NOT NULL,
+                    probe_name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    order_ref TEXT NOT NULL,
+                    ok INTEGER NOT NULL CHECK (ok IN (0, 1)),
+                    latency_ms REAL NOT NULL,
+                    webhook_latency_ms REAL,
+                    http_status INTEGER NOT NULL,
+                    txn_id TEXT,
+                    detail TEXT NOT NULL,
+                    checked_at TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_ledger_payer ON ledger_blocks(payer_vpa);
                 CREATE INDEX IF NOT EXISTS idx_ledger_payee ON ledger_blocks(payee_vpa);
                 CREATE INDEX IF NOT EXISTS idx_nonces_expiry ON used_nonces(expires_at);
+                CREATE INDEX IF NOT EXISTS idx_probe_runs_name ON probe_runs(probe_name, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_probe_runs_cycle ON probe_runs(cycle_id);
                 """
             )
             self._conn.execute(
@@ -644,6 +662,185 @@ class BankStorage:
                 "total_volume_paise": int(ledger_row["vol"]),
                 "total_volume": format_paise(int(ledger_row["vol"])),
                 "pending_collects": pending_collects,
+            }
+
+    def record_probe_runs(
+        self,
+        runs: list[dict[str, Any]],
+        *,
+        max_rows: int = 5000,
+    ) -> None:
+        """Persist a batch of synthetic probe results and cap table retention."""
+        if not runs:
+            return
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.executemany(
+                    """
+                    INSERT INTO probe_runs (
+                        cycle_id, probe_name, category, order_ref, ok,
+                        latency_ms, webhook_latency_ms, http_status,
+                        txn_id, detail, checked_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            str(r["cycle_id"]),
+                            str(r["probe_name"]),
+                            str(r["category"]),
+                            str(r["order_ref"]),
+                            1 if r["ok"] else 0,
+                            float(r["latency_ms"]),
+                            float(r["webhook_latency_ms"])
+                            if r.get("webhook_latency_ms") is not None
+                            else None,
+                            int(r["http_status"]),
+                            r.get("txn_id"),
+                            str(r["detail"])[:240],
+                            str(r["checked_at"]),
+                        )
+                        for r in runs
+                    ],
+                )
+                # Keep the most recent max_rows records so the DB stays compact
+                self._conn.execute(
+                    """
+                    DELETE FROM probe_runs
+                    WHERE id <= (
+                        SELECT id FROM probe_runs ORDER BY id DESC LIMIT 1 OFFSET ?
+                    )
+                    """,
+                    (max_rows,),
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def get_probe_summary(
+        self,
+        *,
+        recent_limit: int = 30,
+        per_probe_window: int = 100,
+    ) -> dict[str, Any]:
+        """Compute per-probe SLIs (uptime %, p50/p95, consecutive failures) and recent traces."""
+        safe_recent = max(1, min(int(recent_limit), 200))
+        safe_window = max(5, min(int(per_probe_window), 500))
+        with self._lock:
+            names = [
+                str(r["probe_name"])
+                for r in self._conn.execute(
+                    "SELECT DISTINCT probe_name FROM probe_runs ORDER BY probe_name ASC"
+                ).fetchall()
+            ]
+            per_probe: list[dict[str, Any]] = []
+            for name in names:
+                rows = self._conn.execute(
+                    """
+                    SELECT cycle_id, probe_name, category, order_ref, ok,
+                           latency_ms, webhook_latency_ms, http_status,
+                           txn_id, detail, checked_at
+                    FROM probe_runs
+                    WHERE probe_name = ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (name, safe_window),
+                ).fetchall()
+                if not rows:
+                    continue
+                total = len(rows)
+                ok_count = sum(int(r["ok"]) for r in rows)
+                fail_count = total - ok_count
+                consecutive_fails = 0
+                for r in rows:
+                    if int(r["ok"]) == 0:
+                        consecutive_fails += 1
+                    else:
+                        break
+                lats = sorted(float(r["latency_ms"]) for r in rows)
+                wh_lats = sorted(
+                    float(r["webhook_latency_ms"])
+                    for r in rows
+                    if r["webhook_latency_ms"] is not None
+                )
+                p50 = lats[min(len(lats) - 1, max(0, (len(lats) - 1) // 2))]
+                p95 = lats[min(len(lats) - 1, math.ceil(0.95 * (len(lats) - 1)))]
+                wh_p95 = (
+                    wh_lats[min(len(wh_lats) - 1, math.ceil(0.95 * (len(wh_lats) - 1)))]
+                    if wh_lats
+                    else None
+                )
+                latest = rows[0]
+                # Oldest->newest dots for sparkline (last 20 runs)
+                spark = [bool(r["ok"]) for r in reversed(rows[:20])]
+                per_probe.append(
+                    {
+                        "probe_name": name,
+                        "category": str(latest["category"]),
+                        "total_runs": total,
+                        "ok_runs": ok_count,
+                        "fail_runs": fail_count,
+                        "uptime_pct": round((ok_count / total) * 100.0, 2),
+                        "consecutive_failures": consecutive_fails,
+                        "last_ok": bool(latest["ok"]),
+                        "last_latency_ms": round(float(latest["latency_ms"]), 2),
+                        "latency_p50_ms": round(p50, 2),
+                        "latency_p95_ms": round(p95, 2),
+                        "webhook_p95_ms": round(wh_p95, 2) if wh_p95 is not None else None,
+                        "last_http_status": int(latest["http_status"]),
+                        "last_order_ref": str(latest["order_ref"]),
+                        "last_txn_id": latest["txn_id"],
+                        "last_detail": str(latest["detail"]),
+                        "last_checked_at": str(latest["checked_at"]),
+                        "recent_outcomes": spark,
+                    }
+                )
+
+            recent_rows = self._conn.execute(
+                """
+                SELECT cycle_id, probe_name, category, order_ref, ok,
+                       latency_ms, webhook_latency_ms, http_status,
+                       txn_id, detail, checked_at
+                FROM probe_runs
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_recent,),
+            ).fetchall()
+            recent_runs = [
+                {
+                    "cycle_id": str(r["cycle_id"]),
+                    "probe_name": str(r["probe_name"]),
+                    "category": str(r["category"]),
+                    "order_ref": str(r["order_ref"]),
+                    "ok": bool(r["ok"]),
+                    "latency_ms": round(float(r["latency_ms"]), 2),
+                    "webhook_latency_ms": (
+                        round(float(r["webhook_latency_ms"]), 2)
+                        if r["webhook_latency_ms"] is not None
+                        else None
+                    ),
+                    "http_status": int(r["http_status"]),
+                    "txn_id": r["txn_id"],
+                    "detail": str(r["detail"]),
+                    "checked_at": str(r["checked_at"]),
+                }
+                for r in recent_rows
+            ]
+            totals_row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt, COALESCE(SUM(ok), 0) AS ok_cnt FROM probe_runs"
+            ).fetchone()
+            total_all = int(totals_row["cnt"])
+            ok_all = int(totals_row["ok_cnt"])
+            return {
+                "total_runs_all": total_all,
+                "ok_runs_all": ok_all,
+                "fail_runs_all": total_all - ok_all,
+                "overall_uptime_pct": round((ok_all / total_all) * 100.0, 2) if total_all else None,
+                "probes": per_probe,
+                "recent_runs": recent_runs,
             }
 
     def verify_chain(self) -> dict[str, Any]:

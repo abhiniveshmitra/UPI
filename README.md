@@ -47,16 +47,39 @@ pip install -e ".[qr]"      # optional: qrcode + Pillow
 pip install -e ".[dev]"     # optional: pytest + ruff
 ```
 
-### 1. Start the Bank Server & Live Dashboard
+### 1. Start the Bank Server, Live Dashboard & Synthetic Probers
 
 ```bash
-python bank_server.py
+python bank_server.py --enable-prober --probe-interval 15
 ```
 
 - API & Dashboard: `http://127.0.0.1:5000/`
+- Prometheus Metrics: `http://127.0.0.1:5000/metrics`
 - SQLite DB persists across restarts in `data/upi_bank.db` (override with `--db :memory:`).
 - Optional TLS: `python bank_server.py --tls-cert cert.pem --tls-key key.pem`
 - KDF profiles: `--kdf-profile standard` (default, 16 MiB scrypt), `high` (32 MiB), or `benchmark` (load-testing only).
+
+#### Continuous Synthetic Probers (8 Golden-Path & Security Canaries)
+
+Rather than waiting for manual traffic, the built-in prober (`--enable-prober`) or standalone CLI (`python prober.py`) continuously executes real blackbox HTTP/HTTPS flows and tracks order traces, uptime %, `p50`/`p95` latencies, webhook delivery latency, and SLO status:
+
+| Probe | Category | What It Verifies |
+|---|---|---|
+| `p2p_roundtrip` | Money Flow | Self-balancing ₹1.00 ping-pong between canary users |
+| `signed_qr_webhook` | Order Flow | Dynamic signed `upi://pay` checkout + HMAC webhook delivery latency + zero PIN leak |
+| `collect_flow` | Order Flow | Merchant collect request create + user PIN approval |
+| `idempotent_retry` | Reliability | Replaying same `idempotency_key` returns cached receipt with no double-debit |
+| `replay_defense` | Security | Reused `nonce` rejected with `HTTP 409 REPLAY_DETECTED` |
+| `tampered_qr_block` | Security | Altered signed QR URI rejected with `HTTP 403 INVALID_QR_SIGNATURE` |
+| `forged_webhook_block` | Security | Unsigned fake POS webhook rejected with `HTTP 401` |
+| `ledger_integrity` | Audit | Full hash-chain & double-entry balance reconciliation passes |
+
+Run standalone (e.g. from CI/cron; exits `0` if all 8 pass, `1` if any fail):
+
+```bash
+python prober.py --bank-url http://127.0.0.1:5000 --once
+python prober.py --bank-url http://127.0.0.1:5000 --interval 30 --json-log --alert-webhook http://127.0.0.1:9000/alert
+```
 
 ### 2. Start a Merchant POS & Signed QR Receiver
 
@@ -114,6 +137,9 @@ Demonstrates why legacy unsalted SHA-256 is cracked in milliseconds vs salted `s
 | `POST` | `/api/accounts/statement` | PIN / password | Authenticated account transaction statement |
 | `POST` | `/api/collect` | Merchant password | Initiate a collect request to a user VPA |
 | `POST` | `/api/collect/{id}/approve` | User PIN | Approve and settle a pending collect request |
+| `GET` | `/api/probes/status?limit=30` | Public | Per-probe SLI summary, sparkline outcomes, SLO status & recent order traces |
+| `POST` | `/api/probes/run` | Public (cooldown) | Trigger one immediate canary cycle (when `--enable-prober` is active) |
+| `GET` | `/metrics` | Public | Prometheus exposition metrics for ledger, orders & synthetic probers |
 
 ---
 
@@ -143,14 +169,16 @@ upi_sim/
   qr.py              # Signed upi://pay URI builder/parser/verifier + optional QR rendering
   storage.py         # SQLite WAL persistence, ACID transfers, hash chain & reconciliation
   bank_service.py    # Domain logic, lockout, collect requests, async HMAC webhooks
-  dashboard.py       # Self-contained live HTML/CSS/JS dashboard
-  http_server.py     # Hardened ThreadingHTTPServer REST API
+  dashboard.py       # Self-contained live HTML/CSS/JS dashboard + prober UI
+  http_server.py     # Hardened ThreadingHTTPServer REST API + /metrics
+  prober.py          # 8 continuous synthetic canary flows + Prometheus metrics
   merchant_pos.py    # Merchant POS & HMAC-verified /notify webhook server
   client.py          # Interactive CLI user client (getpass PIN)
   benchmark.py       # Sequential vs concurrent HTTP benchmark
   pin_demo.py        # SHA-256 vs scrypt & Grover complexity demo
-tests/               # Unit + concurrency + live HTTP E2E tests
+tests/               # Unit + concurrency + prober + live HTTP E2E tests
 bank_server.py       # CLI wrapper -> upi_sim.http_server
+prober.py            # CLI wrapper -> upi_sim.prober
 upi_machine.py       # CLI wrapper -> upi_sim.merchant_pos
 user_client.py       # CLI wrapper -> upi_sim.client
 simulate_10000_users.py  # CLI wrapper -> upi_sim.benchmark
